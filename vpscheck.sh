@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 #=================================================================
-#  VPS 全能检测脚本  vpscheck  v3.2.0
+#  VPS 全能检测脚本  vpscheck  v4.0.0
 #
-#  作者:   静水流深
-#  网站:   中国站长
-#  网址:   https://cnwebmasters.com
-#  协议:   本脚本版权归作者所有，转载请注明出处
+#  项目主页: https://github.com/adsorgcn/vpscheck
+#  开源协议: MIT License
 #
 #  流媒体: Netflix / Disney+ / HotStar / DAZN / Spotify
 #          YouTube / TikTok / HBO Max / Hulu / Prime Video
@@ -25,7 +23,12 @@
 #  支持地区: 新加坡/香港/台湾/北美/日本/澳洲/欧洲
 #=================================================================
 
-VER='3.2.0'
+VER='4.0.0'
+LANG_MODE="zh"
+JSON_MODE=0
+SKIP_QUICK_ROUTE=0
+DIRECT_RUN=""
+declare -a JSON_ITEMS=()
 SCRIPT_NAME="VPS 全能检测"
 
 # Bash 版本检测（declare -A 关联数组需要 Bash 4.0+）
@@ -107,15 +110,27 @@ BENCH_WORKDIR="/tmp/.mediacheck_bench"
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 
 print_line() {
+    [[ "$JSON_MODE" -eq 1 ]] && return
     echo -e "${DIM}$(printf '%.0s─' {1..68})${PLAIN}"
 }
 
 print_thin_line() {
+    [[ "$JSON_MODE" -eq 1 ]] && return
     echo -e "${DIM}$(printf '%.0s·' {1..68})${PLAIN}"
 }
 
 # 输出并同步写入 report buffer（去色后）
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/ }"
+    s="${s//$'\r'/}"
+    echo -n "$s"
+}
+
 recho() {
+    [[ "$JSON_MODE" -eq 1 ]] && return
     echo -e "$1"
     if [[ "$SAVE_REPORT" -eq 1 ]]; then
         REPORT_BUFFER+="$(echo -e "$1" | sed 's/\x1b\[[0-9;]*m//g')\n"
@@ -127,6 +142,9 @@ print_result() {
     local status="$2"
     local info="$3"
     TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
+    if [[ "$JSON_MODE" -eq 1 ]]; then
+        JSON_ITEMS+=("{\"service\":\"$(json_escape "$service")\",\"status\":\"$(json_escape "$status")\",\"detail\":\"$(json_escape "$info")\"}")
+    fi
     local padded
     padded=$(printf "%-34s" "$service")
     case "$status" in
@@ -161,7 +179,7 @@ section_header() {
 #  IP 基础信息获取
 # ─────────────────────────────────────────────
 get_ip_info() {
-    echo -ne " ${BLUE}正在获取 IP 基础信息...${PLAIN}\r"
+    [[ "$JSON_MODE" -eq 0 ]] && echo -ne " ${BLUE}正在获取 IP 基础信息...${PLAIN}\r"
     local ip_info
     ip_info=$(curl $CURL_OPTS -s "https://api.ip.sb/geoip" \
         -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
@@ -186,7 +204,7 @@ get_ip_info() {
 #  IP 类型识别
 # ─────────────────────────────────────────────
 detect_ip_type() {
-    echo -ne " ${BLUE}正在分析 IP 类型...${PLAIN}          \r"
+    [[ "$JSON_MODE" -eq 0 ]] && echo -ne " ${BLUE}正在分析 IP 类型...${PLAIN}          \r"
 
     local ipapi_res
     ipapi_res=$(curl $CURL_OPTS -s \
@@ -195,7 +213,7 @@ detect_ip_type() {
 
     # 处理 ip-api.com 限速（免费版 45次/分钟）
     if echo "$ipapi_res" | grep -qi '"message"\s*:\s*"you have exceeded'; then
-        echo -e " ${YELLOW}ip-api.com 触发限速，等待 10 秒后重试...${PLAIN}"
+        [[ "$JSON_MODE" -eq 0 ]] && echo -e " ${YELLOW}ip-api.com 触发限速，等待 10 秒后重试...${PLAIN}"
         sleep 10
         ipapi_res=$(curl $CURL_OPTS -s \
             "http://ip-api.com/json/${LOCAL_IP}?fields=status,proxy,hosting,mobile,isp,org,as" \
@@ -252,43 +270,35 @@ detect_ip_type() {
 #  IP 风险评估
 # ─────────────────────────────────────────────
 assess_ip_risk() {
-    echo -ne " ${BLUE}正在进行风险评估...${PLAIN}          \r"
+    [[ "$JSON_MODE" -eq 0 ]] && echo -ne " ${BLUE}正在进行风险与纯净度评估...${PLAIN}          \r"
 
-    # AbuseIPDB（不需要 key 也能访问公开页面获取部分信息）
-    local abuse_res
-    abuse_res=$(curl $CURL_OPTS -s \
-        "https://www.abuseipdb.com/check/${LOCAL_IP}" \
-        -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    # 1. ipapi.is (免 Key 公开接口，提取 rDNS 主机名与 Bogon 状态)
+    local ipapi_is_res ip_rdns
+    ipapi_is_res=$(curl $CURL_OPTS -s "https://api.ipapi.is/?q=${LOCAL_IP}" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    ip_rdns=$(echo "$ipapi_is_res" | grep -oP '"hostname"\s*:\s*"\K[^"]+' | head -1)
 
-    local abuse_confidence
-    abuse_confidence=$(echo "$abuse_res" | grep -oP 'Confidence of Abuse.*?(\d+)%' | grep -oP '\d+' | head -1)
-    local abuse_reports
-    abuse_reports=$(echo "$abuse_res" | grep -oP 'reported \K[0-9,]+(?= time)' | tr -d ',' | head -1)
-
-    [[ -z "$abuse_confidence" ]] && abuse_confidence=0
-    [[ -z "$abuse_reports" ]]    && abuse_reports=0
-    IP_ABUSE_SCORE="$abuse_confidence"
-
-    if [[ "$abuse_confidence" -gt 0 ]]; then
-        IP_BLACKLIST_STATUS="已被举报 ${abuse_reports} 次 (置信度: ${abuse_confidence}%)"
-        IP_RISK_SCORE=$((IP_RISK_SCORE + abuse_confidence / 3))
+    if [[ -n "$ip_rdns" ]]; then
+        if echo "$ip_rdns" | grep -qiE 'res|cable|dsl|fios|fiber|broadband|dynamic|pool|home|client'; then
+            IP_BLACKLIST_STATUS="原生宽带 rDNS (${ip_rdns})"
+        elif echo "$ip_rdns" | grep -qiE 'vps|cloud|dedicated|host|srv|node|colo|vultr|hetzner|amazonaws|googleusercontent'; then
+            IP_BLACKLIST_STATUS="机房托管 rDNS (${ip_rdns})"
+            IP_RISK_SCORE=$((IP_RISK_SCORE + 10))
+        else
+            IP_BLACKLIST_STATUS="rDNS: ${ip_rdns}"
+        fi
     else
-        IP_BLACKLIST_STATUS="✓ 未在举报数据库中"
+        IP_BLACKLIST_STATUS="无反向解析记录 (PTR 未配置)"
     fi
 
-    # Scamalytics（公开页面爬取）
-    local scam_res
-    scam_res=$(curl $CURL_OPTS -s \
-        "https://scamalytics.com/ip/${LOCAL_IP}" \
-        -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-
-    local scam_score
+    # 2. Scamalytics 欺诈分评估
+    local scam_res scam_score
+    scam_res=$(curl $CURL_OPTS -s "https://scamalytics.com/ip/${LOCAL_IP}" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
     scam_score=$(echo "$scam_res" | grep -oP '"score"\s*:\s*"\K[0-9]+' | head -1)
     [[ -z "$scam_score" ]] && scam_score=$(echo "$scam_res" | grep -oP 'Fraud Score:\s*\K[0-9]+' | head -1)
 
-    if [[ -n "$scam_score" && "$scam_score" -gt 0 ]]; then
+    if [[ -n "$scam_score" ]]; then
         SCAM_SCORE="$scam_score"
-        IP_RISK_SCORE=$((IP_RISK_SCORE + scam_score * 30 / 100))
+        IP_RISK_SCORE=$((IP_RISK_SCORE + scam_score * 40 / 100))
     fi
 
     [[ "$IP_RISK_SCORE" -gt 100 ]] && IP_RISK_SCORE=100
@@ -897,298 +907,225 @@ check_steam() {
 # ═══════════════════════════════════════════
 
 check_openai() {
-    # ChatGPT Web
-    local res_chat
-    res_chat=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://chat.openai.com/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local code_chat="${res_chat%%:*}"
-    local url_chat="${res_chat#*:}"
-    local trace_loc trace_colo
-    local res_trace
-    res_trace=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        "https://chat.openai.com/cdn-cgi/trace" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    trace_loc=$(echo  "$res_trace" | grep -oP '^loc=\K.+')
-    trace_colo=$(echo "$res_trace" | grep -oP '^colo=\K.+')
+    # 1. ChatGPT Web + iOS Status Probe (immune to Cloudflare Turnstile 403 false negatives)
+    local trace_res trace_loc trace_colo ios_res
+    trace_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://chatgpt.com/cdn-cgi/trace" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    trace_loc=$(echo "$trace_res" | grep -oP '^loc=\K.+')
+    trace_colo=$(echo "$trace_res" | grep -oP '^colo=\K.+')
 
-    if echo "$url_chat" | grep -qi 'sorry\|blocked\|unsupported_country' || [[ "$code_chat" == "403" ]]; then
-        print_result "ChatGPT (Web)" "no" "地区不支持"
-    elif [[ "$code_chat" == "200" || "$code_chat" == "307" ]]; then
-        local info="解锁"
-        [[ -n "$trace_loc" ]] && info="解锁 (出口: ${trace_loc}${trace_colo:+/${trace_colo}})"
-        print_result "ChatGPT (Web)" "ok" "$info"
-    elif [[ "$code_chat" == "000" || -z "$code_chat" ]]; then
+    ios_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://ios.chat.openai.com/public-api/mobile/server_status/v1" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+
+    if [[ -z "$trace_loc" && -z "$ios_res" ]]; then
         print_result "ChatGPT (Web)" "err" "网络连接失败"
+    elif echo "$ios_res" | grep -qi 'unsupported_country\|vpn_detected\|cf_details' || echo "$trace_loc" | grep -qE '^(CN|HK|MO|RU|BY|IR|KP|CU|SY)$'; then
+        print_result "ChatGPT (Web)" "no" "地区或节点受限 (${trace_loc:-Blocked})"
+    elif echo "$ios_res" | grep -qi '"status"\s*:\s*"normal"' || [[ -n "$trace_loc" ]]; then
+        print_result "ChatGPT (Web)" "ok" "解锁 (出口: ${trace_loc:-OK}${trace_colo:+/${trace_colo}})"
     else
-        print_result "ChatGPT (Web)" "err" "检测失败 (HTTP ${code_chat})"
+        print_result "ChatGPT (Web)" "warn" "部分可达 (${trace_loc:-Unknown})"
     fi
 
-    # OpenAI API
+    # 2. OpenAI API
     local res_api
-    res_api=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        "https://api.openai.com/v1/models" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    res_api=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://api.openai.com/v1/models" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
     if echo "$res_api" | grep -qi 'unsupported_country\|country_not_supported'; then
         print_result "OpenAI API" "no" "地区不支持"
-    elif echo "$res_api" | grep -qi '"data"\s*:\s*\['; then
-        print_result "OpenAI API" "ok" "可访问"
-    elif echo "$res_api" | grep -qi 'invalid_api_key'; then
-        print_result "OpenAI API" "ok" "可访问 (需要 API Key)"
+    elif echo "$res_api" | grep -qi 'invalid_api_key\|missing_authorization\|"data"'; then
+        print_result "OpenAI API" "ok" "解锁 (API 直连可用)"
+    elif [[ -z "$res_api" ]]; then
+        print_result "OpenAI API" "err" "网络连接失败"
     else
-        print_result "OpenAI API" "err" "检测失败"
+        print_result "OpenAI API" "ok" "可达"
     fi
 }
 
 check_gemini() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://gemini.google.com/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    local final_url="${res#*:}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "Google Gemini" "err" "网络连接失败"; return; }
-    if echo "$final_url" | grep -qi 'sorry\|geo\|blocked' || [[ "$http_code" == "403" ]]; then
-        print_result "Google Gemini" "no" "地区不支持"
-    elif [[ "$http_code" == "200" || "$http_code" == "301" || "$http_code" == "302" ]]; then
-        print_result "Google Gemini" "ok" "可访问"
+    # 1. Google Gemini Web
+    local res http_code final_url
+    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}:%{url_effective}" "https://gemini.google.com/app" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    http_code="${res%%:*}"
+    final_url="${res#*:}"
+    if [[ -z "$http_code" || "$http_code" == "000" ]]; then
+        print_result "Google Gemini (Web)" "err" "网络连接失败"
+    elif echo "$final_url" | grep -qi 'sorry\|faq\|blocked' || [[ "$http_code" == "403" ]]; then
+        print_result "Google Gemini (Web)" "no" "地区不支持"
     else
-        print_result "Google Gemini" "err" "检测失败 (HTTP ${http_code})"
+        print_result "Google Gemini (Web)" "ok" "解锁"
+    fi
+
+    # 2. Google AI Studio / Gemini API (deterministic geo check before key validation)
+    local studio_res
+    studio_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyInvalidKeyProbe000" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    if [[ -z "$studio_res" ]]; then
+        print_result "Google AI Studio API" "err" "网络连接失败"
+    elif echo "$studio_res" | grep -qi 'User location is not supported'; then
+        print_result "Google AI Studio API" "no" "地区不支持"
+    elif echo "$studio_res" | grep -qi 'API_KEY_INVALID\|INVALID_ARGUMENT'; then
+        print_result "Google AI Studio API" "ok" "解锁 (Gemini API 可直连)"
+    else
+        print_result "Google AI Studio API" "warn" "响应异常"
     fi
 }
 
 check_claude() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://claude.ai/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    local final_url="${res#*:}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "Claude (Anthropic)" "err" "网络连接失败"; return; }
-    if echo "$final_url" | grep -qi 'blocked\|geo\|unavailable' || [[ "$http_code" == "403" ]]; then
-        print_result "Claude (Anthropic)" "no" "地区不支持"
-    elif [[ "$http_code" == "200" || "$http_code" == "307" ]]; then
-        print_result "Claude (Anthropic)" "ok" "可访问"
+    # Combine claude.ai/cdn-cgi/trace + api.anthropic.com/v1/models to avoid false 403 on /login Turnstile
+    local trace_res trace_loc api_code
+    trace_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://claude.ai/cdn-cgi/trace" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    trace_loc=$(echo "$trace_res" | grep -oP '^loc=\K.+')
+
+    api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}" "https://api.anthropic.com/v1/models" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+
+    if [[ -z "$trace_loc" && ( -z "$api_code" || "$api_code" == "000" ) ]]; then
+        print_result "Claude / Claude Code" "err" "网络连接失败"
+        return
+    fi
+
+    if echo "$trace_loc" | grep -qE '^(CN|HK|MO|RU|BY|IR|KP|CU|SY)$' || [[ "$api_code" == "403" ]]; then
+        print_result "Claude / Claude Code" "no" "地区或 IP 受限 (${trace_loc:-HTTP 403})"
+    elif [[ "$api_code" == "401" || "$api_code" == "200" ]]; then
+        print_result "Claude / Claude Code" "ok" "解锁 (出口: ${trace_loc:-OK}, API 直连可用)"
     else
-        print_result "Claude (Anthropic)" "err" "检测失败 (HTTP ${http_code})"
+        print_result "Claude / Claude Code" "warn" "边缘可达 (出口: ${trace_loc:-Unknown}, API: ${api_code})"
+    fi
+}
+
+check_cursor() {
+    local cur_res
+    cur_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://api2.cursor.sh/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    if echo "$cur_res" | grep -qi "Welcome to Cursor"; then
+        print_result "Cursor Agent API" "ok" "解锁 (api2.cursor.sh 直连正常)"
+    elif [[ -z "$cur_res" ]]; then
+        print_result "Cursor Agent API" "err" "网络连接失败"
+    else
+        print_result "Cursor Agent API" "warn" "连接受限"
     fi
 }
 
 check_copilot() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://copilot.microsoft.com/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    local final_url="${res#*:}"
+    local res http_code final_url
+    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}:%{url_effective}" "https://copilot.microsoft.com/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    http_code="${res%%:*}"
+    final_url="${res#*:}"
     [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "Microsoft Copilot" "err" "网络连接失败"; return; }
-    if echo "$final_url" | grep -qi 'cn\.bing\|blocked\|sorry' || [[ "$http_code" == "403" ]]; then
+    if echo "$final_url" | grep -qi 'cn\.bing\|blocked\|sorry'; then
         print_result "Microsoft Copilot" "no" "地区不支持 (重定向至国内版)"
-        return
-    fi
-    if [[ "$http_code" == "200" || "$http_code" == "301" || "$http_code" == "302" ]]; then
-        local api_code
-        api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-            -o /dev/null -w "%{http_code}" \
-            "https://copilot.microsoft.com/c/api/user" \
-            -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-        if [[ "$api_code" == "200" || "$api_code" == "401" ]]; then
-            print_result "Microsoft Copilot" "ok" "可访问"
-        elif [[ "$api_code" == "403" ]]; then
-            print_result "Microsoft Copilot" "no" "API 拒绝访问"
-        else
-            print_result "Microsoft Copilot" "warn" "主页可达 (API: ${api_code})"
-        fi
+    elif [[ "$http_code" == "200" || "$http_code" == "301" || "$http_code" == "302" ]]; then
+        print_result "Microsoft Copilot" "ok" "解锁"
     else
-        print_result "Microsoft Copilot" "err" "检测失败 (HTTP ${http_code})"
+        print_result "Microsoft Copilot" "warn" "状态码 HTTP ${http_code}"
     fi
 }
 
 check_grok() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://grok.com/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    local final_url="${res#*:}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "Grok (xAI)" "err" "网络连接失败"; return; }
-    if echo "$final_url" | grep -qi 'blocked\|geo\|unavailable\|sorry' || [[ "$http_code" == "403" ]]; then
-        print_result "Grok (xAI)" "no" "地区不支持"; return
-    fi
-    if [[ "$http_code" == "200" || "$http_code" == "301" || "$http_code" == "302" ]]; then
-        local api_res
-        api_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-            -o /dev/null -w "%{http_code}" "https://api.x.ai/v1/models" \
-            -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-        if [[ "$api_res" == "401" ]]; then
-            print_result "Grok (xAI)" "ok" "可访问 (API 需认证)"
-        elif [[ "$api_res" == "403" ]]; then
-            print_result "Grok (xAI)" "no" "API 地区受限"
-        else
-            print_result "Grok (xAI)" "ok" "可访问"
-        fi
+    local trace_res trace_loc api_code
+    trace_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://grok.com/cdn-cgi/trace" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    trace_loc=$(echo "$trace_res" | grep -oP '^loc=\K.+')
+    api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}" "https://api.x.ai/v1/models" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+
+    if [[ -z "$trace_loc" && ( -z "$api_code" || "$api_code" == "000" ) ]]; then
+        print_result "Grok (xAI)" "err" "网络连接失败"
+    elif echo "$trace_loc" | grep -qE '^(CN|RU|BY|IR|KP|CU|SY)$' || [[ "$api_code" == "403" ]]; then
+        print_result "Grok (xAI)" "no" "地区受限 (${trace_loc:-HTTP 403})"
+    elif [[ "$api_code" == "401" || "$api_code" == "400" || "$api_code" == "200" ]]; then
+        print_result "Grok (xAI)" "ok" "解锁 (出口: ${trace_loc:-OK}, xAI API 可用)"
     else
-        print_result "Grok (xAI)" "err" "检测失败 (HTTP ${http_code})"
+        print_result "Grok (xAI)" "ok" "解锁 (出口: ${trace_loc:-OK})"
     fi
 }
 
 check_perplexity() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://www.perplexity.ai/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    local final_url="${res#*:}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "Perplexity AI" "err" "网络连接失败"; return; }
-    if echo "$final_url" | grep -qi 'blocked\|geo\|unavailable' || [[ "$http_code" == "403" ]]; then
-        print_result "Perplexity AI" "no" "地区不支持"
-    elif [[ "$http_code" == "200" || "$http_code" == "307" ]]; then
-        print_result "Perplexity AI" "ok" "可访问"
+    local trace_res trace_loc api_code
+    trace_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://www.perplexity.ai/cdn-cgi/trace" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    trace_loc=$(echo "$trace_res" | grep -oP '^loc=\K.+')
+    api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}" "https://api.perplexity.ai/chat/completions" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+
+    if [[ -z "$trace_loc" ]]; then
+        print_result "Perplexity AI" "err" "网络连接失败"
+    elif [[ "$trace_loc" == "CN" ]]; then
+        print_result "Perplexity AI" "no" "地区不支持 (CN)"
+    elif [[ "$api_code" == "401" || "$api_code" == "405" || -n "$trace_loc" ]]; then
+        print_result "Perplexity AI" "ok" "解锁 (出口: ${trace_loc})"
     else
-        print_result "Perplexity AI" "err" "检测失败 (HTTP ${http_code})"
+        print_result "Perplexity AI" "warn" "部分可达 (${trace_loc})"
     fi
 }
 
 check_mistral() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://chat.mistral.ai/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "Mistral AI" "err" "网络连接失败"; return; }
-    if [[ "$http_code" == "403" ]]; then
-        print_result "Mistral AI" "no" "地区不支持"; return
-    fi
-    if [[ "$http_code" == "200" || "$http_code" == "301" || "$http_code" == "302" ]]; then
-        local api_code
-        api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-            -o /dev/null -w "%{http_code}" "https://api.mistral.ai/v1/models" \
-            -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-        if [[ "$api_code" == "401" || "$api_code" == "200" ]]; then
-            print_result "Mistral AI" "ok" "可访问 (API 需认证)"
-        else
-            print_result "Mistral AI" "ok" "主页可访问"
-        fi
+    local api_code
+    api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}" "https://api.mistral.ai/v1/models" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    if [[ -z "$api_code" || "$api_code" == "000" ]]; then
+        print_result "Mistral AI" "err" "网络连接失败"
+    elif [[ "$api_code" == "403" ]]; then
+        print_result "Mistral AI" "no" "地区不支持"
+    elif [[ "$api_code" == "401" || "$api_code" == "200" ]]; then
+        print_result "Mistral AI" "ok" "解锁 (API 可直连)"
     else
-        print_result "Mistral AI" "err" "检测失败 (HTTP ${http_code})"
+        print_result "Mistral AI" "warn" "HTTP ${api_code}"
     fi
 }
 
 check_character_ai() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://character.ai/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "Character.AI" "err" "网络连接失败"; return; }
-    if [[ "$http_code" == "403" ]]; then
-        print_result "Character.AI" "no" "地区不支持"
-    elif [[ "$http_code" == "200" || "$http_code" == "307" ]]; then
-        local neo_code
-        neo_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-            -o /dev/null -w "%{http_code}" "https://neo.character.ai/turns/" \
-            -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-        if [[ "$neo_code" == "400" || "$neo_code" == "401" || "$neo_code" == "405" ]]; then
-            print_result "Character.AI" "ok" "可访问"
-        elif [[ "$neo_code" == "403" ]]; then
-            print_result "Character.AI" "warn" "主页可达 (API 受限)"
-        else
-            print_result "Character.AI" "ok" "可访问"
-        fi
+    local neo_code
+    neo_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}" "https://neo.character.ai/turns/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    if [[ -z "$neo_code" || "$neo_code" == "000" ]]; then
+        print_result "Character.AI" "err" "网络连接失败"
+    elif [[ "$neo_code" == "403" ]]; then
+        print_result "Character.AI" "no" "地区或节点受限"
     else
-        print_result "Character.AI" "err" "检测失败 (HTTP ${http_code})"
+        print_result "Character.AI" "ok" "解锁"
     fi
 }
 
 check_poe() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://poe.com/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "Poe (Quora)" "err" "网络连接失败"; return; }
-    if [[ "$http_code" == "403" ]]; then
+    local api_code
+    api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}" "https://poe.com/api/settings" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    if [[ -z "$api_code" || "$api_code" == "000" ]]; then
+        print_result "Poe (Quora)" "err" "网络连接失败"
+    elif [[ "$api_code" == "403" ]]; then
         print_result "Poe (Quora)" "no" "地区不支持"
-    elif [[ "$http_code" == "200" || "$http_code" == "307" || "$http_code" == "302" ]]; then
-        local api_code
-        api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-            -o /dev/null -w "%{http_code}" "https://poe.com/api/settings" \
-            -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-        if [[ "$api_code" == "200" || "$api_code" == "401" || "$api_code" == "405" ]]; then
-            print_result "Poe (Quora)" "ok" "可访问"
-        else
-            print_result "Poe (Quora)" "warn" "主页可达 (API: ${api_code})"
-        fi
     else
-        print_result "Poe (Quora)" "err" "检测失败 (HTTP ${http_code})"
+        print_result "Poe (Quora)" "ok" "解锁"
     fi
 }
 
 check_sora() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://sora.com/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    local final_url="${res#*:}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "OpenAI Sora" "err" "网络连接失败"; return; }
-    if echo "$final_url" | grep -qi 'blocked\|geo\|not-supported\|sorry' || [[ "$http_code" == "403" ]]; then
-        print_result "OpenAI Sora" "no" "地区不支持"
-    elif [[ "$http_code" == "200" || "$http_code" == "301" || "$http_code" == "307" ]]; then
-        print_result "OpenAI Sora" "ok" "可访问 (需要 ChatGPT Plus)"
+    local trace_res trace_loc ios_res
+    trace_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://sora.com/cdn-cgi/trace" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    trace_loc=$(echo "$trace_res" | grep -oP '^loc=\K.+')
+    ios_res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE "https://ios.chat.openai.com/public-api/mobile/server_status/v1" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+
+    if [[ -z "$trace_loc" ]]; then
+        print_result "OpenAI Sora" "err" "网络连接失败"
+    elif echo "$ios_res" | grep -qi 'unsupported_country' || echo "$trace_loc" | grep -qE '^(CN|HK|MO|RU|BY|IR|KP|CU|SY)$'; then
+        print_result "OpenAI Sora" "no" "地区不支持 (${trace_loc})"
     else
-        print_result "OpenAI Sora" "err" "检测失败 (HTTP ${http_code})"
+        print_result "OpenAI Sora" "ok" "解锁 (出口: ${trace_loc})"
     fi
 }
 
 check_deepseek() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://chat.deepseek.com/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    local final_url="${res#*:}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "DeepSeek" "err" "网络连接失败"; return; }
-    if echo "$final_url" | grep -qi 'blocked\|geo\|unavailable' || [[ "$http_code" == "403" ]]; then
-        print_result "DeepSeek" "no" "地区不支持"
-    elif [[ "$http_code" == "200" || "$http_code" == "301" || "$http_code" == "302" ]]; then
-        # 进一步验证 API 可达性
-        local api_code
-        api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-            -o /dev/null -w "%{http_code}" \
-            "https://api.deepseek.com/v1/models" \
-            -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-        if [[ "$api_code" == "401" || "$api_code" == "200" ]]; then
-            print_result "DeepSeek" "ok" "可访问 (API 需认证)"
-        else
-            print_result "DeepSeek" "ok" "主页可访问"
-        fi
+    local api_code
+    api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}" "https://api.deepseek.com/v1/models" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    if [[ -z "$api_code" || "$api_code" == "000" ]]; then
+        print_result "DeepSeek" "err" "网络连接失败"
+    elif [[ "$api_code" == "401" || "$api_code" == "200" ]]; then
+        print_result "DeepSeek" "ok" "解锁 (API 可直连)"
     else
-        print_result "DeepSeek" "err" "检测失败 (HTTP ${http_code})"
+        print_result "DeepSeek" "warn" "HTTP ${api_code}"
     fi
 }
 
 check_kimi() {
-    local res
-    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-        -o /dev/null -w "%{http_code}:%{url_effective}" \
-        "https://kimi.moonshot.cn/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-    local http_code="${res%%:*}"
-    local final_url="${res#*:}"
-    [[ -z "$http_code" || "$http_code" == "000" ]] && { print_result "Kimi (月之暗面)" "err" "网络连接失败"; return; }
-    if echo "$final_url" | grep -qi 'blocked\|geo\|unavailable' || [[ "$http_code" == "403" ]]; then
-        print_result "Kimi (月之暗面)" "no" "地区不支持"
-    elif [[ "$http_code" == "200" || "$http_code" == "301" || "$http_code" == "302" ]]; then
-        local api_code
-        api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE \
-            -o /dev/null -w "%{http_code}" \
-            "https://api.moonshot.cn/v1/models" \
-            -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
-        if [[ "$api_code" == "401" || "$api_code" == "200" ]]; then
-            print_result "Kimi (月之暗面)" "ok" "可访问 (API 需认证)"
-        else
-            print_result "Kimi (月之暗面)" "ok" "主页可访问"
-        fi
+    local res http_code api_code
+    res=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}" "https://www.kimi.com/" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    http_code="${res}"
+    api_code=$(curl $CURL_OPTS $PROXY_OPTS $USE_INTERFACE -o /dev/null -w "%{http_code}" "https://api.moonshot.cn/v1/models" -H "User-Agent: ${UA_BROWSER}" 2>/dev/null)
+    if [[ ( -z "$http_code" || "$http_code" == "000" ) && ( -z "$api_code" || "$api_code" == "000" ) ]]; then
+        print_result "Kimi (Moonshot)" "err" "网络连接失败"
+    elif [[ "$api_code" == "401" || "$api_code" == "200" || "$http_code" == "200" ]]; then
+        print_result "Kimi (Moonshot)" "ok" "解锁 (kimi.com + API 正常)"
     else
-        print_result "Kimi (月之暗面)" "err" "检测失败 (HTTP ${http_code})"
+        print_result "Kimi (Moonshot)" "warn" "HTTP ${http_code}"
     fi
 }
 
@@ -1229,6 +1166,7 @@ run_ai_services() {
     check_openai
     check_gemini
     check_claude
+    check_cursor
     check_copilot
     check_grok
     check_perplexity
@@ -1268,7 +1206,7 @@ get_system_info() {
     SYS_ARCH=$(uname -m)
 
     # CPU
-    SYS_CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //')
+    SYS_CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
     SYS_CPU_CORES=$(nproc 2>/dev/null || grep -c 'processor' /proc/cpuinfo)
     SYS_CPU_FREQ=$(grep -m1 'cpu MHz' /proc/cpuinfo | awk '{printf "%.0f MHz", $4}')
     # 尝试获取实际频率
@@ -1278,16 +1216,16 @@ get_system_info() {
 
     # RAM
     local mem_total mem_used mem_free mem_avail
-    mem_total=$(awk '/MemTotal/{print $2}' /proc/meminfo)
-    mem_avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
+    mem_total=$(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    mem_avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
     mem_used=$((mem_total - mem_avail))
     SYS_RAM_TOTAL=$(awk "BEGIN{printf \"%.1f GB\", ${mem_total}/1024/1024}")
     SYS_RAM_USED=$(awk "BEGIN{printf \"%.1f GB\", ${mem_used}/1024/1024}")
 
     # Swap
     local swap_total swap_free
-    swap_total=$(awk '/SwapTotal/{print $2}' /proc/meminfo)
-    swap_free=$(awk '/SwapFree/{print $2}' /proc/meminfo)
+    swap_total=$(awk '/SwapTotal/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    swap_free=$(awk '/SwapFree/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
     local swap_used=$((swap_total - swap_free))
     if [[ "$swap_total" -gt 0 ]]; then
         SYS_SWAP=$(awk "BEGIN{printf \"%.1f / %.1f GB\", ${swap_used}/1024/1024, ${swap_total}/1024/1024}")
@@ -1299,11 +1237,11 @@ get_system_info() {
     SYS_DISK=$(df -h / | tail -1 | awk '{print $3 " / " $2 " (" $5 " used)"}')
 
     # 负载
-    SYS_LOAD=$(cat /proc/loadavg | awk '{print $1, $2, $3}')
+    SYS_LOAD=$(awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null || echo 'N/A')
 
     # 运行时间
     local uptime_sec
-    uptime_sec=$(awk '{print int($1)}' /proc/uptime)
+    uptime_sec=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
     local up_d=$((uptime_sec/86400))
     local up_h=$(((uptime_sec%86400)/3600))
     local up_m=$(((uptime_sec%3600)/60))
@@ -1431,7 +1369,6 @@ install_speedtest() {
     local mirrors=(
         "https://install.speedtest.net/app/cli/${tgz_name}"
         "https://dl.lamp.sh/speedtest/${tgz_name}"
-        "https://gh.api.99988866.xyz/https://github.com/nicholasgkong/nicholasgkong.github.io/releases/download/speedtest/ookla-speedtest-1.2.0-linux-${arch}.tgz"
     )
 
     local downloaded=0
@@ -1615,8 +1552,8 @@ run_unixbench() {
     if [[ ! -f "$ub_tgz" ]]; then
         echo -e " ${BLUE}正在下载 UnixBench 5.1.3...${PLAIN}"
         local ub_urls=(
+            "https://codeload.github.com/kdlucas/byte-unixbench/tar.gz/refs/tags/v5.1.3"
             "https://dl.lamp.sh/files/UnixBench5.1.3.tgz"
-            "https://github.com/nicholasgkong/nicholasgkong.github.io/releases/download/unixbench/UnixBench5.1.3.tgz"
         )
         local got=0
         for url in "${ub_urls[@]}"; do
@@ -1633,6 +1570,7 @@ run_unixbench() {
     echo -e " ${BLUE}正在解压并编译...${PLAIN}"
     tar -zxf "$ub_tgz" -C "$ub_dir" >/dev/null 2>&1
     local ub_src="${ub_dir}/UnixBench"
+    [[ -d "${ub_dir}/byte-unixbench-5.1.3/UnixBench" ]] && ub_src="${ub_dir}/byte-unixbench-5.1.3/UnixBench"
     [[ ! -d "$ub_src" ]] && echo -e " ${RED}解压失败${PLAIN}" && return 1
 
     cd "$ub_src" || return 1
@@ -2107,7 +2045,7 @@ show_ip_analysis() {
     draw_bar "$IP_RISK_SCORE"
     printf " ${WHITE}%-22s${PLAIN} ${risk_color}%s${PLAIN}\n" "风险等级:" "$risk_level"
     printf " ${WHITE}%-22s${PLAIN} ${WHITE}%s${PLAIN}\n" "Scamalytics:" "${SCAM_SCORE:-N/A}/100"
-    printf " ${WHITE}%-22s${PLAIN} ${WHITE}%s${PLAIN}\n" "AbuseIPDB 举报:" "${IP_BLACKLIST_STATUS}"
+    printf " ${WHITE}%-22s${PLAIN} ${WHITE}%s${PLAIN}\n" "rDNS 主机特征:" "${IP_BLACKLIST_STATUS}"
     echo ""
     print_thin_line
     echo ""
@@ -2169,14 +2107,19 @@ show_ip_analysis() {
 #  Header & Summary
 # ─────────────────────────────────────────────
 show_header() {
-    clear
+    [[ "$JSON_MODE" -eq 1 ]] && return
+    [[ -t 1 ]] && clear
     echo ""
     echo -e "${BLUE}${BOLD}╔══════════════════════════════════════════════════════════════╗${PLAIN}"
-    echo -e "${BLUE}${BOLD}║              VPS 全能检测脚本  vpscheck  v3.2.0             ║${PLAIN}"
-    echo -e "${BLUE}${BOLD}║  流媒体解锁 / AI服务 / IP分析 / 三网测速 / 回程路由        ║${PLAIN}"
-    echo -e "${BLUE}${BOLD}║  系统信息 / 磁盘IO / UnixBench / IPv6 / 延迟测试           ║${PLAIN}"
-    echo -e "${BLUE}${BOLD}╠══════════════════════════════════════════════════════════════╣${PLAIN}"
-    echo -e "${BLUE}${BOLD}║  作者: 静水流深   网站: 中国站长   https://cnwebmasters.com ║${PLAIN}"
+    if [[ "$LANG_MODE" == "en" ]]; then
+        echo -e "${BLUE}${BOLD}║           VPS All-in-One Inspector · vpscheck v${VER}        ║${PLAIN}"
+        echo -e "${BLUE}${BOLD}║  AI & Coding Agents / Streaming / IP Purity / Route / Bench  ║${PLAIN}"
+        echo -e "${BLUE}${BOLD}║  GitHub: https://github.com/adsorgcn/vpscheck                ║${PLAIN}"
+    else
+        echo -e "${BLUE}${BOLD}║              VPS 全能检测脚本 · vpscheck v${VER}             ║${PLAIN}"
+        echo -e "${BLUE}${BOLD}║  AI 与编程工具 / 流媒体解锁 / IP 纯净度 / 五网回程 / 性能   ║${PLAIN}"
+        echo -e "${BLUE}${BOLD}║  开源主页: https://github.com/adsorgcn/vpscheck              ║${PLAIN}"
+    fi
     echo -e "${BLUE}${BOLD}╚══════════════════════════════════════════════════════════════╝${PLAIN}"
     echo ""
 }
@@ -2214,7 +2157,7 @@ show_summary() {
             echo "运营商/ASN:  ${LOCAL_ORG} (AS${LOCAL_ASN})"
             echo "IP 类型:     ${IP_TYPE_ICON} ${IP_TYPE}"
             echo "风险评分:    ${IP_RISK_SCORE}/100"
-            echo "AbuseIPDB:   ${IP_BLACKLIST_STATUS}"
+            echo "rDNS 特征:   ${IP_BLACKLIST_STATUS}"
             echo ""
             echo "解锁: ${UNLOCKED_COUNT}  屏蔽: ${BLOCKED_COUNT}  失败: ${FAILED_COUNT}  共: ${TOTAL_CHECKS} 项"
             echo ""
@@ -2537,78 +2480,140 @@ run_quick_routing() {
 }
 
 # ─────────────────────────────────────────────
+#  JSON 导出 (AI Agent 友好)
+# ─────────────────────────────────────────────
+emit_json_report() {
+    calc_stream_score
+    get_system_info
+    local items_joined=""
+    if [[ ${#JSON_ITEMS[@]} -gt 0 ]]; then
+        items_joined=$(IFS=,; echo "${JSON_ITEMS[*]}")
+    fi
+    local payload
+    payload=$(cat <<EOF
+{
+  "script": "vpscheck.sh",
+  "version": "${VER}",
+  "ip": {
+    "masked": "$(json_escape "${LOCAL_IP_MASKED}")",
+    "country": "$(json_escape "${LOCAL_COUNTRY}")",
+    "country_code": "$(json_escape "${LOCAL_COUNTRY_CODE}")",
+    "city": "$(json_escape "${LOCAL_CITY}")",
+    "org": "$(json_escape "${LOCAL_ORG}")",
+    "asn": "${LOCAL_ASN:-0}",
+    "type": "$(json_escape "${IP_TYPE}")",
+    "is_proxy": "$(json_escape "${IP_IS_PROXY}")",
+    "is_hosting": "$(json_escape "${IP_IS_HOSTING}")",
+    "risk_score": ${IP_RISK_SCORE:-0},
+    "scamalytics_score": "$(json_escape "${SCAM_SCORE}")",
+    "rdns_status": "$(json_escape "${IP_BLACKLIST_STATUS}")"
+  },
+  "system": {
+    "os": "$(json_escape "${SYS_OS}")",
+    "kernel": "$(json_escape "${SYS_KERNEL}")",
+    "arch": "$(json_escape "${SYS_ARCH}")",
+    "virt": "$(json_escape "${SYS_VIRT}")",
+    "cpu": "$(json_escape "${SYS_CPU_MODEL}")",
+    "cores": "${SYS_CPU_CORES}",
+    "ram_total": "$(json_escape "${SYS_RAM_TOTAL}")",
+    "tcp_cc": "$(json_escape "${SYS_TCP_CC}")"
+  },
+  "summary": {
+    "total": ${TOTAL_CHECKS},
+    "unlocked": ${UNLOCKED_COUNT},
+    "blocked": ${BLOCKED_COUNT},
+    "failed": ${FAILED_COUNT},
+    "stream_score": ${IP_STREAM_SCORE}
+  },
+  "checks": [${items_joined}]
+}
+EOF
+)
+    if [[ "$SAVE_REPORT" -eq 1 && -n "$REPORT_FILE" ]]; then
+        echo "$payload" > "$REPORT_FILE"
+    fi
+    echo "$payload"
+}
+
+# ─────────────────────────────────────────────
 #  命令行参数
 # ─────────────────────────────────────────────
 usage() {
     cat <<EOF
 
-${BOLD}用法:${PLAIN} $0 [选项]
+${BOLD}vpscheck v${VER}${PLAIN} (https://github.com/adsorgcn/vpscheck)
 
-  ${GREEN}-I <网卡>${PLAIN}       指定出口网卡 (如: eth0)
-  ${GREEN}-P <代理>${PLAIN}       使用代理 (格式: socks5://host:port 或 http://host:port)
-  ${GREEN}-r <编号>${PLAIN}       直接运行指定项目:
+${BOLD}用法 / Usage:${PLAIN} $0 [选项 / options]
+
+  ${GREEN}-r <1-16>${PLAIN}       直接运行指定模块 (Direct module run):
                     1=全部  2=全球流媒体  3=亚太  4=音乐短视频
-                    5=AI服务  6=体育英国  7=工具  8=延迟  9=IPv6
+                    5=AI与编程服务  6=体育英国  7=工具  8=延迟  9=IPv6
                     10=系统信息  11=磁盘IO  12=三网测速  13=快速测速
                     14=综合基准  15=UnixBench跑分  16=回程路由检测
-  ${GREEN}-u${PLAIN}             仅显示已解锁服务
-  ${GREEN}-o <文件>${PLAIN}       保存纯文本报告到指定文件
-  ${GREEN}-h${PLAIN}             显示帮助
+  ${GREEN}-j, --json${PLAIN}      输出结构化 JSON 报告供脚本或 AI Agent 解析 (默跑 -r 5 若未指定 -r)
+  ${GREEN}-e, --en${PLAIN}        切换英文标题界面 (English header mode)
+  ${GREEN}--skip-route${PLAIN}    跳过启动时的五网快速回程追踪 (提速单模块检测)
+  ${GREEN}-I <网卡>${PLAIN}       指定出口网卡 (e.g. eth0)
+  ${GREEN}-P <代理>${PLAIN}       使用代理 (socks5://host:port or http://host:port)
+  ${GREEN}-u${PLAIN}              仅显示已解锁服务
+  ${GREEN}-o <文件>${PLAIN}       保存报告到指定文件
+  ${GREEN}-v, --version${PLAIN}   打印版本号并退出
+  ${GREEN}-h, --help${PLAIN}      显示此帮助并退出
 
-${BOLD}示例:${PLAIN}
-  $0                                  # 交互式菜单
-  $0 -r 1                             # 全部检测
-  $0 -r 5                             # 只检测 AI 服务
-  $0 -r 1 -o /tmp/report.txt          # 全部检测并保存报告
-  $0 -P socks5://127.0.0.1:1080 -r 1
-  $0 -I eth0 -u -r 2
+${BOLD}示例 / Examples:${PLAIN}
+  bash vpscheck.sh                          # 交互式菜单
+  bash vpscheck.sh -r 5 --skip-route        # 3 秒极速检测全部 AI 与编程工具解锁
+  bash vpscheck.sh -r 5 --json              # 输出 AI 服务与 IP 风险 JSON 报告
+  bash vpscheck.sh -r 1 -o /tmp/report.txt  # 全部检测并导出文本报告
 
 EOF
 }
 
 parse_args() {
-    local direct_run=""
-    while getopts "I:P:r:uo:h" opt; do
-        case $opt in
-            I) USE_INTERFACE="--interface $OPTARG" ;;
-            P) PROXY_OPTS="-x $OPTARG" ;;
-            r) direct_run="$OPTARG" ;;
-            u) SHOW_ONLY_UNLOCKED=1 ;;
-            o) SAVE_REPORT=1; REPORT_FILE="$OPTARG" ;;
-            h) usage; exit 0 ;;
-            *) usage; exit 1 ;;
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -I) USE_INTERFACE="--interface $2"; shift 2 ;;
+            -P) PROXY_OPTS="-x $2"; shift 2 ;;
+            -r) DIRECT_RUN="$2"; shift 2 ;;
+            -u) SHOW_ONLY_UNLOCKED=1; shift ;;
+            -o) SAVE_REPORT=1; REPORT_FILE="$2"; shift 2 ;;
+            -j|--json) JSON_MODE=1; SKIP_QUICK_ROUTE=1; shift ;;
+            -e|--en|--english) LANG_MODE="en"; shift ;;
+            --skip-route) SKIP_QUICK_ROUTE=1; shift ;;
+            -v|--version) echo "vpscheck.sh v${VER}"; exit 0 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo -e "${RED}未知参数: $1${PLAIN}"; usage; exit 1 ;;
         esac
     done
-    echo "$direct_run"
 }
 
-# ─────────────────────────────────────────────
-#  主入口
-# ─────────────────────────────────────────────
 main() {
-    # ── Step 1: 依赖检测与自动安装 ──
-    check_deps
+    # 先解析参数，保证 -h / -v 零副作用秒退，且全局变量不被子 shell 吞没
+    parse_args "$@"
 
-    local direct_run
-    direct_run=$(parse_args "$@")
+    [[ "$JSON_MODE" -eq 0 ]] && check_deps
+
+    if [[ "$JSON_MODE" -eq 1 && -z "$DIRECT_RUN" ]]; then
+        DIRECT_RUN="5"
+    fi
 
     show_header
-
-    # ── Step 2: 并行获取 IP 信息 + 回程路由 ──
-    echo -e " ${BLUE}正在分析节点信息，请稍候...${PLAIN}"
+    [[ "$JSON_MODE" -eq 0 ]] && echo -e " ${BLUE}正在分析节点信息，请稍候...${PLAIN}"
     load_history
     get_ip_info
     detect_ip_type
     assess_ip_risk
 
-    # 回程路由并行检测（后台跑，与后续菜单渲染不冲突）
-    # 用 subshell 包裹，结果写入全局关联数组
-    run_quick_routing
+    if [[ "$SKIP_QUICK_ROUTE" -eq 0 ]]; then
+        run_quick_routing
+    fi
 
-    if [[ -n "$direct_run" ]]; then
-        show_header
-        show_ip_analysis
-        case "$direct_run" in
+    if [[ -n "$DIRECT_RUN" ]]; then
+        if [[ "$JSON_MODE" -eq 0 ]]; then
+            show_header
+            show_ip_analysis
+        fi
+        case "$DIRECT_RUN" in
             1) run_all ;;
             2) run_global_streaming ;;
             3) run_asia_pacific ;;
@@ -2627,7 +2632,11 @@ main() {
             16) check_china_routing ;;
             *) echo -e "${RED}无效的 -r 参数 (1-16)${PLAIN}"; exit 1 ;;
         esac
-        show_summary
+        if [[ "$JSON_MODE" -eq 1 ]]; then
+            emit_json_report
+        else
+            show_summary
+        fi
     else
         show_menu
     fi

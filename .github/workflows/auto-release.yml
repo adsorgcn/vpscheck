@@ -1,0 +1,52 @@
+name: CI & Auto Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'vpscheck.sh'
+      - '.github/workflows/auto-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  lint-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify LF line endings, Bash syntax & JSON CLI
+        run: |
+          if grep -Pq '\r$' vpscheck.sh; then
+            echo "ERROR: CRLF line endings detected in vpscheck.sh!"
+            exit 1
+          fi
+          bash -n vpscheck.sh
+          bash vpscheck.sh --version
+          bash vpscheck.sh --help >/dev/null
+          bash vpscheck.sh -r 5 --json | python3 -m json.tool
+
+      - name: Cut automated GitHub Release on version bump
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(grep -m1 "^VER='" vpscheck.sh | cut -d"'" -f2)
+          TAG="v${VER}"
+          echo "Detected script version: ${TAG}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping release creation."
+            exit 0
+          fi
+          sha256sum vpscheck.sh > vpscheck.sh.sha256
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse "${TAG}" >/dev/null 2>&1; then
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+          fi
+          gh release create "${TAG}" vpscheck.sh vpscheck.sh.sha256             --title "vpscheck ${TAG}"             --generate-notes
